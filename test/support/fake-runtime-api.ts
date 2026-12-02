@@ -26,7 +26,15 @@ export interface FakeRuntimeApi {
   close: () => Promise<void>;
 }
 
-export const startFakeRuntimeApi = (invocations: Invocation[]): FakeRuntimeApi => {
+export interface FakeOptions {
+  /** The status for a POST to this path; 202 by default. */
+  postStatus?: (path: string) => number;
+}
+
+export const startFakeRuntimeApi = (
+  invocations: Invocation[],
+  options: FakeOptions = {},
+): FakeRuntimeApi => {
   const queue = [...invocations];
   const posts: Post[] = [];
   const requests: string[] = [];
@@ -51,7 +59,8 @@ export const startFakeRuntimeApi = (invocations: Invocation[]): FakeRuntimeApi =
       }
       if (req.method === 'POST') {
         posts.push({ path: pathname, body: await req.text(), headers: req.headers });
-        return Response.json({ status: 'OK' }, { status: 202 });
+        const status = options.postStatus?.(pathname) ?? 202;
+        return Response.json({ status: status < 300 ? 'OK' : 'Rejected' }, { status });
       }
       return new Response('not found', { status: 404 });
     },

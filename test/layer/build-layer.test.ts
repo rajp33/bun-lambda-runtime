@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { trustedChecksum } from '../../scripts/build-layer';
 
 /**
  * Runs scripts/build-layer.ts against a local fake of Bun's release downloads: a fixture zip
@@ -43,7 +44,9 @@ beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'build-layer-'));
   const aarch64 = await releaseZip('aarch64');
   const x64 = await releaseZip('x64');
-  const tampered = new Uint8Array(x64);
+  hashes = { aarch64: sha256(aarch64), x64: sha256(x64) };
+  // Same length as the real zip, different bytes.
+  const tampered = new Uint8Array(aarch64).map((byte, index) => (index === 0 ? byte ^ 1 : byte));
   files = new Map([
     ['/bun-v1.4.4/bun-linux-aarch64.zip', aarch64],
     ['/bun-v1.4.4/bun-linux-x64.zip', x64],
@@ -53,10 +56,16 @@ beforeAll(async () => {
         `${sha256(aarch64)}  bun-linux-aarch64.zip\n${sha256(x64)}  bun-linux-x64.zip\n`,
       ),
     ],
-    // 9.9.9 publishes a checksum that does not match its zip.
+    // 9.9.9 serves a zip that does not match the checksum.
     ['/bun-v9.9.9/bun-linux-aarch64.zip', tampered],
     [
       '/bun-v9.9.9/SHASUMS256.txt',
+      new TextEncoder().encode(`${sha256(aarch64)}  bun-linux-aarch64.zip\n`),
+    ],
+    // 9.9.8 serves the right zip, but its SHASUMS256.txt disagrees with --sha256.
+    ['/bun-v9.9.8/bun-linux-aarch64.zip', aarch64],
+    [
+      '/bun-v9.9.8/SHASUMS256.txt',
       new TextEncoder().encode(`${'0'.repeat(64)}  bun-linux-aarch64.zip\n`),
     ],
     // 8.8.8 publishes no checksum for the zip.
@@ -78,8 +87,26 @@ afterAll(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-const buildLayer = (args: string[], cwd: string) =>
-  run([process.execPath, SCRIPT, '--base-url', `http://127.0.0.1:${server.port}`, ...args], cwd);
+let hashes: { aarch64: string; x64: string };
+
+/** Runs the script against the local fake, trusting `sha256` (the fixture's by default). */
+const buildLayer = (args: string[], cwd: string, sha256Arg = hashes.aarch64) =>
+  run(
+    [
+      process.execPath,
+      SCRIPT,
+      '--base-url',
+      `http://127.0.0.1:${server.port}`,
+      '--sha256',
+      sha256Arg,
+      ...args,
+    ],
+    cwd,
+  );
+
+/** Runs the script with exactly these arguments. */
+const buildLayerRaw = (args: string[], cwd: string) =>
+  run([process.execPath, SCRIPT, ...args], cwd);
 
 const listZip = async (zip: string): Promise<string[]> => {
   const result = await run(['unzip', '-Z1', zip], dir);
@@ -110,16 +137,24 @@ describe('build-layer', () => {
     const out = join(cwd, 'layer.zip');
     // A stale file at --out is replaced, not added to.
     await writeFile(out, 'stale');
-    const result = await buildLayer(['--arch', 'x64', '--out', out], cwd);
+    const result = await buildLayer(['--arch', 'x64', '--out', out], cwd, hashes.x64);
     expect(result.code).toBe(0);
     expect(await listZip(out)).toEqual(['bin/bun', 'bootstrap']);
   });
 
-  it('aborts on a checksum mismatch and writes nothing', async () => {
+  it('aborts when the zip does not match the trusted checksum, and writes nothing', async () => {
     const cwd = await mkdtemp(join(dir, 'out-'));
     const result = await buildLayer(['--version', '9.9.9'], cwd);
     expect(result.code).toBe(1);
     expect(result.stderr).toContain('SHA-256 mismatch for bun-linux-aarch64.zip');
+    expect(await Bun.file(join(cwd, 'bun-lambda-layer-aarch64.zip')).exists()).toBe(false);
+  });
+
+  it('aborts when SHASUMS256.txt disagrees with the trusted checksum', async () => {
+    const cwd = await mkdtemp(join(dir, 'out-'));
+    const result = await buildLayer(['--version', '9.9.8'], cwd);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('SHASUMS256.txt lists');
     expect(await Bun.file(join(cwd, 'bun-lambda-layer-aarch64.zip')).exists()).toBe(false);
   });
 
@@ -142,5 +177,42 @@ describe('build-layer', () => {
     const result = await buildLayer(['--arch', 'arm'], cwd);
     expect(result.code).toBe(1);
     expect(result.stderr).toContain('--arch must be aarch64 or x64');
+  });
+
+  it('rejects a --sha256 that is not 64 hex digits', async () => {
+    const cwd = await mkdtemp(join(dir, 'out-'));
+    const result = await buildLayer([], cwd, 'abc');
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('--sha256 must be 64 hex digits');
+  });
+
+  it('needs --sha256 for a version without a pinned checksum', async () => {
+    const cwd = await mkdtemp(join(dir, 'out-'));
+    const result = await buildLayerRaw(['--version', '1.3.0'], cwd);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('no pinned SHA-256 for Bun 1.3.0 (linux-aarch64)');
+  });
+
+  it('refuses a non-https base URL without --sha256', async () => {
+    const cwd = await mkdtemp(join(dir, 'out-'));
+    const result = await buildLayerRaw(['--base-url', `http://127.0.0.1:${server.port}`], cwd);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('refusing http://127.0.0.1');
+    expect(await Bun.file(join(cwd, 'bun-lambda-layer-aarch64.zip')).exists()).toBe(false);
+  });
+});
+
+describe('trustedChecksum', () => {
+  it('pins Bun 1.4.4 to the checksums it published', () => {
+    expect(trustedChecksum('1.4.4', 'aarch64', undefined)).toBe(
+      'baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e',
+    );
+    expect(trustedChecksum('1.4.4', 'x64', undefined)).toBe(
+      'bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c',
+    );
+  });
+
+  it('prefers --sha256, lower-cased', () => {
+    expect(trustedChecksum('1.4.4', 'x64', 'A'.repeat(64))).toBe('a'.repeat(64));
   });
 });

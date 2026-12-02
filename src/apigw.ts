@@ -16,8 +16,8 @@ const BODILESS_METHODS = new Set(['GET', 'HEAD']);
 /**
  * The `Request` an API Gateway HTTP API event describes.
  *
- * - The URL is `rawPath` and `rawQueryString`, unchanged, on the `host` header (or
- *   `requestContext.domainName`), with the `x-forwarded-proto` scheme (or `https`).
+ * - The URL is `rawPath` and `rawQueryString`, unchanged, on `requestContext.domainName` (not
+ *   the client's `Host` header), with the `x-forwarded-proto` scheme (or `https`).
  * - Header values are kept as sent; nothing is split on commas. `x-forwarded-for` is the value
  *   API Gateway set.
  * - `cookies` become one `Cookie` header, joined with `; `.
@@ -28,7 +28,8 @@ export const toRequest = (event: ApiGatewayV2Event): Request => {
   if (event.cookies !== undefined && event.cookies.length > 0) {
     headers.set('cookie', event.cookies.join('; '));
   }
-  const host = headers.get('host') ?? event.requestContext.domainName;
+  // API Gateway sets domainName; the Host header is whatever the client sent.
+  const host = event.requestContext.domainName;
   const scheme = headers.get('x-forwarded-proto') ?? 'https';
   const query = event.rawQueryString === '' ? '' : `?${event.rawQueryString}`;
   const url = new URL(`${scheme}://${host}${event.rawPath}${query}`);
@@ -46,23 +47,42 @@ export const toRequest = (event: ApiGatewayV2Event): Request => {
 const TEXTUAL_TYPES = new Set(['application/json', 'application/xml', 'application/javascript']);
 
 /**
- * Whether a body of this content type goes to API Gateway as text: `text/*`, `application/json`,
- * `application/*+json`, `application/xml` and `application/javascript`. Anything else, and a
- * body without a content type, goes as base64.
+ * Whether a body with these headers may go to API Gateway as text: the media type is `text/*`,
+ * `application/json`, `application/*+json`, `application/xml` or `application/javascript`; there
+ * is no `content-encoding` (or it is `identity`); and the charset is absent or UTF-8. Anything
+ * else, and a body without a content type, goes as base64.
  */
-const isTextual = (contentType: string | null): boolean => {
-  if (contentType === null) return false;
-  const mediaType = (contentType.split(';')[0] ?? '').trim().toLowerCase();
-  return (
+const mayBeText = (headers: Headers): boolean => {
+  const encoding = headers.get('content-encoding')?.trim().toLowerCase() ?? 'identity';
+  const contentType = headers.get('content-type');
+  if (encoding !== 'identity' || contentType === null) return false;
+  const [type = '', ...parameters] = contentType.split(';');
+  const mediaType = type.trim().toLowerCase();
+  const textual =
     mediaType.startsWith('text/') ||
     TEXTUAL_TYPES.has(mediaType) ||
-    /^application\/[^/]+\+json$/.test(mediaType)
-  );
+    /^application\/[^/]+\+json$/.test(mediaType);
+  const charset = parameters
+    .map((parameter) => parameter.trim().toLowerCase())
+    .find((parameter) => parameter.startsWith('charset='))
+    ?.slice('charset='.length)
+    .replace(/^"(.*)"$/, '$1');
+  return textual && (charset === undefined || charset === 'utf-8' || charset === 'utf8');
+};
+
+/** The bytes as UTF-8 text, or `undefined` if they are not valid UTF-8. */
+const utf8 = (bytes: Uint8Array): string | undefined => {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
 };
 
 /**
  * The API Gateway HTTP API result for a `Response`: every `Set-Cookie` in `cookies`, every other
- * header as one string, and the body as text if its content type is textual, else base64.
+ * header as one string, and the body as text if it is textual, unencoded UTF-8 (see
+ * `mayBeText`), else base64.
  */
 export const toResult = async (res: Response): Promise<ApiGatewayV2Result> => {
   const headers: Record<string, string> = {};
@@ -70,12 +90,12 @@ export const toResult = async (res: Response): Promise<ApiGatewayV2Result> => {
     if (name !== 'set-cookie') headers[name] = value;
   }
   const bytes = new Uint8Array(await res.arrayBuffer());
-  const text = bytes.length === 0 || isTextual(res.headers.get('content-type'));
+  const text = bytes.length === 0 ? '' : mayBeText(res.headers) ? utf8(bytes) : undefined;
   return {
     statusCode: res.status,
     headers,
     cookies: res.headers.getSetCookie(),
-    body: text ? new TextDecoder().decode(bytes) : Buffer.from(bytes).toString('base64'),
-    isBase64Encoded: !text,
+    body: text ?? Buffer.from(bytes).toString('base64'),
+    isBase64Encoded: text === undefined,
   };
 };

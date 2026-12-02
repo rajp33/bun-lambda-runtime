@@ -244,3 +244,165 @@ describe('runLoop', () => {
     expect(error).toBeInstanceOf(Error);
   });
 });
+
+describe('runLoop, when the Runtime API refuses a post', () => {
+  const next = 'GET /2018-06-01/runtime/invocation/next';
+
+  it('reports a result over 6 MB as Function.ResponseSizeTooLarge and carries on', async () => {
+    fake = startFakeRuntimeApi([
+      { requestId: 'r1', event: event('/big') },
+      { requestId: 'r2', event: event('/small') },
+    ]);
+    const { entries, log } = memoryLog();
+    await stopped(
+      runLoop({
+        api: fake.api,
+        log,
+        handler: async (req) =>
+          new Response(req.url.endsWith('/big') ? 'x'.repeat(6_291_556) : 'ok', {
+            headers: { 'content-type': 'text/plain' },
+          }),
+      }),
+    );
+    expect(fake.posts.map((post) => post.path)).toEqual([
+      '/2018-06-01/runtime/invocation/r1/error',
+      '/2018-06-01/runtime/invocation/r2/response',
+    ]);
+    expect(JSON.parse(fake.posts[0]?.body ?? '')).toEqual({
+      errorType: 'Function.ResponseSizeTooLarge',
+      errorMessage: 'The response is over the 6291556-byte limit of a Lambda response',
+    });
+    expect(entries.find((entry) => entry['requestId'] === 'r1')).toMatchObject({
+      level: 'error',
+      errorType: 'Function.ResponseSizeTooLarge',
+    });
+  });
+
+  it('logs a 4xx on /response and carries on', async () => {
+    fake = startFakeRuntimeApi(
+      [
+        { requestId: 'r1', event: event('/') },
+        { requestId: 'r2', event: event('/') },
+      ],
+      { postStatus: (path) => (path.includes('/r1/') ? 413 : 202) },
+    );
+    const { entries, log } = memoryLog();
+    const error = await stopped(
+      runLoop({ api: fake.api, log, handler: async () => new Response('ok') }),
+    );
+    expect(error.message).toContain('410');
+    expect(fake.requests).toEqual([
+      next,
+      'POST /2018-06-01/runtime/invocation/r1/response',
+      next,
+      'POST /2018-06-01/runtime/invocation/r2/response',
+      next,
+    ]);
+    expect(entries).toContainEqual({
+      level: 'error',
+      message: 'The Lambda Runtime API answered 413 to POST /invocation/r1/response',
+      requestId: 'r1',
+    });
+  });
+
+  it('logs a 4xx on /error and carries on', async () => {
+    fake = startFakeRuntimeApi(
+      [
+        { requestId: 'r1', event: event('/boom') },
+        { requestId: 'r2', event: event('/') },
+      ],
+      { postStatus: (path) => (path.endsWith('/error') ? 400 : 202) },
+    );
+    const { log } = memoryLog();
+    await stopped(
+      runLoop({
+        api: fake.api,
+        log,
+        handler: async (req) => {
+          if (req.url.endsWith('/boom')) throw new Error('boom');
+          return new Response('ok');
+        },
+      }),
+    );
+    expect(fake.requests).toEqual([
+      next,
+      'POST /2018-06-01/runtime/invocation/r1/error',
+      next,
+      'POST /2018-06-01/runtime/invocation/r2/response',
+      next,
+    ]);
+  });
+
+  it('stops on a 5xx', async () => {
+    fake = startFakeRuntimeApi(
+      [
+        { requestId: 'r1', event: event('/') },
+        { requestId: 'r2', event: event('/') },
+      ],
+      { postStatus: () => 500 },
+    );
+    const { log } = memoryLog();
+    const error = await stopped(
+      runLoop({ api: fake.api, log, handler: async () => new Response('ok') }),
+    );
+    expect(error.message).toBe(
+      'The Lambda Runtime API answered 500 to POST /invocation/r1/response',
+    );
+    expect(fake.requests).toEqual([next, 'POST /2018-06-01/runtime/invocation/r1/response']);
+  });
+});
+
+describe('runLoop, details', () => {
+  it('strips characters outside [A-Za-z0-9._-] from the error type', async () => {
+    fake = startFakeRuntimeApi([
+      { requestId: 'r1', event: event('/') },
+      { requestId: 'r2', event: event('/') },
+    ]);
+    const { log } = memoryLog();
+    const names = ['Bad\r\nX-Injected: 1', '\r\n'];
+    await stopped(
+      runLoop({
+        api: fake.api,
+        log,
+        handler: async () => {
+          const error = new Error('x');
+          error.name = names.shift() ?? '';
+          throw error;
+        },
+      }),
+    );
+    expect(JSON.parse(fake.posts[0]?.body ?? '')).toEqual({
+      errorType: 'BadX-Injected1',
+      errorMessage: 'Internal error',
+    });
+    expect(JSON.parse(fake.posts[1]?.body ?? '')).toEqual({
+      errorType: 'Error',
+      errorMessage: 'Internal error',
+    });
+    expect(
+      fake.posts.map((post) => post.headers.get('lambda-runtime-function-error-type')),
+    ).toEqual(['BadX-Injected1', 'Error']);
+  });
+
+  it('waits for the next invocation without a fetch timeout', async () => {
+    fake = startFakeRuntimeApi([{ requestId: 'r1', event: event('/') }]);
+    const { log } = memoryLog();
+    const timeouts: string[] = [];
+    const tracking: typeof fetch = Object.assign(
+      (input: string | URL | Request, init?: BunFetchRequestInit) => {
+        const url = input instanceof Request ? input.url : input.toString();
+        timeouts.push(`${new URL(url).pathname} ${String(init?.timeout)}`);
+        return fetch(input, init);
+      },
+      { preconnect: fetch.preconnect },
+    );
+    await stopped(
+      runLoop({ api: fake.api, log, fetch: tracking, handler: async () => new Response('') }),
+    );
+    expect(timeouts).toEqual([
+      '/2018-06-01/runtime/invocation/next false',
+      '/2018-06-01/runtime/invocation/r1/response undefined',
+      '/2018-06-01/runtime/invocation/next false',
+    ]);
+  });
+});

@@ -1,10 +1,13 @@
 #!/usr/bin/env bun
 /**
  * Builds the Lambda layer: Bun's Linux release binary at `bin/bun` and this package's `bootstrap`,
- * zipped. The release zip is checked against the SHA-256 in the release's SHASUMS256.txt before it
- * is used.
+ * zipped.
  *
- *   bun scripts/build-layer.ts [--arch aarch64|x64] [--version 1.4.4] [--out <zip>]
+ *   bun scripts/build-layer.ts [--arch aarch64|x64] [--version 1.4.4] [--sha256 <hex>] [--out <zip>]
+ *
+ * The release zip must match a SHA-256 the caller trusts: the one pinned here for the default
+ * version, or `--sha256` (required for any other version, and for a non-https `--base-url`).
+ * The release's SHASUMS256.txt, served from the same place as the zip, is only a cross-check.
  *
  * Needs `zip` and `unzip` on the PATH.
  */
@@ -20,6 +23,33 @@ const BOOTSTRAP = fileURLToPath(new URL('../bootstrap', import.meta.url));
 
 type Arch = 'aarch64' | 'x64';
 const isArch = (value: string): value is Arch => value === 'aarch64' || value === 'x64';
+
+/** The SHA-256 of each release zip, as Bun published them in the release's SHASUMS256.txt. */
+const PINNED_SHA256: Record<string, Record<Arch, string>> = {
+  '1.4.4': {
+    aarch64: 'baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e',
+    x64: 'bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c',
+  },
+};
+
+/** The SHA-256 the zip must have: `--sha256` if given, else the pinned one for the version. */
+export const trustedChecksum = (
+  version: string,
+  arch: Arch,
+  override: string | undefined,
+): string => {
+  if (override !== undefined) {
+    if (!/^[0-9a-f]{64}$/i.test(override)) throw new Error('--sha256 must be 64 hex digits');
+    return override.toLowerCase();
+  }
+  const pinned = PINNED_SHA256[version]?.[arch];
+  if (pinned === undefined) {
+    throw new Error(
+      `no pinned SHA-256 for Bun ${version} (linux-${arch}); pass the zip's checksum with --sha256`,
+    );
+  }
+  return pinned;
+};
 
 const say = (message: string): void => {
   process.stderr.write(`build-layer: ${message}\n`);
@@ -52,13 +82,19 @@ const main = async (): Promise<void> => {
       arch: { type: 'string', default: 'aarch64' },
       version: { type: 'string', default: DEFAULT_VERSION },
       out: { type: 'string' },
+      sha256: { type: 'string' },
       'base-url': { type: 'string', default: DEFAULT_BASE_URL },
     },
   });
   const { arch, version } = values;
   if (!isArch(arch)) throw new Error('--arch must be aarch64 or x64');
+  const expected = trustedChecksum(version, arch, values.sha256);
+  const baseUrl = values['base-url'];
+  if (new URL(baseUrl).protocol !== 'https:' && values.sha256 === undefined) {
+    throw new Error(`refusing ${baseUrl}: a base URL that is not https needs --sha256`);
+  }
   const out = resolve(values.out ?? `bun-lambda-layer-${arch}.zip`);
-  const release = `${values['base-url'].replace(/\/$/, '')}/bun-v${version}`;
+  const release = `${baseUrl.replace(/\/$/, '')}/bun-v${version}`;
   const name = `bun-linux-${arch}.zip`;
 
   say(`downloading ${release}/${name}`);
@@ -66,7 +102,10 @@ const main = async (): Promise<void> => {
     download(`${release}/SHASUMS256.txt`),
     download(`${release}/${name}`),
   ]);
-  const expected = publishedChecksum(new TextDecoder().decode(shasums), name);
+  const published = publishedChecksum(new TextDecoder().decode(shasums), name);
+  if (published !== expected) {
+    throw new Error(`SHASUMS256.txt lists ${published} for ${name}, not the trusted ${expected}`);
+  }
   const actual = new Bun.CryptoHasher('sha256').update(zip).digest('hex');
   if (actual !== expected) {
     throw new Error(`SHA-256 mismatch for ${name}: expected ${expected}, got ${actual}`);
@@ -91,7 +130,9 @@ const main = async (): Promise<void> => {
   say(`wrote ${out} (Bun ${version}, linux-${arch}, sha256 ${actual})`);
 };
 
-main().catch((error: Error) => {
-  say(error.message);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((error: Error) => {
+    say(error.message);
+    process.exit(1);
+  });
+}

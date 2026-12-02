@@ -5,7 +5,7 @@ import { apiGatewayEvent, PNG_BYTES, withMethod } from '../support/events';
 const base64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64');
 
 describe('toRequest', () => {
-  it('builds the URL from the host header, rawPath and rawQueryString', () => {
+  it('builds the URL from requestContext.domainName, rawPath and rawQueryString', () => {
     const request = toRequest(
       apiGatewayEvent({ rawPath: '/events/e1', rawQueryString: 'a=1&b=2' }),
     );
@@ -34,7 +34,12 @@ describe('toRequest', () => {
     );
   });
 
-  it('falls back to requestContext.domainName and https without host or proto headers', () => {
+  it('prefers requestContext.domainName over the host header', () => {
+    const event = apiGatewayEvent({ headers: { host: 'attacker.test' }, rawPath: '/x' });
+    expect(toRequest(event).url).toBe('https://api.example.test/x');
+  });
+
+  it('uses requestContext.domainName and https without host or proto headers', () => {
     const event = apiGatewayEvent({ headers: {}, rawPath: '/x' });
     event.requestContext.domainName = 'abc123.execute-api.eu-west-1.amazonaws.com';
     expect(toRequest(event).url).toBe('https://abc123.execute-api.eu-west-1.amazonaws.com/x');
@@ -42,7 +47,7 @@ describe('toRequest', () => {
 
   it('uses x-forwarded-proto when API Gateway sets it', () => {
     const event = apiGatewayEvent({ headers: { host: 'h.test', 'x-forwarded-proto': 'http' } });
-    expect(toRequest(event).url).toBe('http://h.test/');
+    expect(toRequest(event).url).toBe('http://api.example.test/');
   });
 
   it('joins cookies into one Cookie header and never sends Set-Cookie', () => {
@@ -170,6 +175,54 @@ describe('toResult', () => {
       expect(result).toMatchObject({ body: 'eA==', isBase64Encoded: true });
     });
   }
+
+  it('base64-encodes a gzip-encoded JSON body', async () => {
+    const gzipped = Bun.gzipSync(new TextEncoder().encode('{"a":1}'));
+    const result = await toResult(
+      new Response(gzipped, {
+        headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+      }),
+    );
+    expect(result.isBase64Encoded).toBe(true);
+    expect(new Uint8Array(Buffer.from(result.body, 'base64'))).toEqual(gzipped);
+    expect(result.headers['content-encoding']).toBe('gzip');
+  });
+
+  it('keeps a body with content-encoding identity as text', async () => {
+    const result = await toResult(
+      new Response('{}', {
+        headers: { 'content-type': 'application/json', 'content-encoding': 'identity' },
+      }),
+    );
+    expect(result).toMatchObject({ body: '{}', isBase64Encoded: false });
+  });
+
+  it('base64-encodes a latin-1 text/plain body', async () => {
+    const latin1 = new Uint8Array([0x63, 0x61, 0x66, 0xe9]); // "café" in ISO-8859-1
+    const result = await toResult(
+      new Response(latin1, { headers: { 'content-type': 'text/plain; charset=ISO-8859-1' } }),
+    );
+    expect(result.isBase64Encoded).toBe(true);
+    expect(new Uint8Array(Buffer.from(result.body, 'base64'))).toEqual(latin1);
+  });
+
+  it('keeps a body with charset utf-8, in any case and quoted, as text', async () => {
+    for (const charset of ['utf-8', 'UTF-8', '"utf-8"']) {
+      const result = await toResult(
+        new Response('café', { headers: { 'content-type': `text/plain; charset=${charset}` } }),
+      );
+      expect(result).toMatchObject({ body: 'café', isBase64Encoded: false });
+    }
+  });
+
+  it('falls back to base64 when a textual body is not valid UTF-8', async () => {
+    const bytes = new Uint8Array([0x7b, 0xff, 0xfe, 0x7d]);
+    const result = await toResult(
+      new Response(bytes, { headers: { 'content-type': 'application/json' } }),
+    );
+    expect(result.isBase64Encoded).toBe(true);
+    expect(new Uint8Array(Buffer.from(result.body, 'base64'))).toEqual(bytes);
+  });
 
   it('returns an empty body for a response without one', async () => {
     const result = await toResult(new Response(null, { status: 204 }));
