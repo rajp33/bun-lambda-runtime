@@ -1,0 +1,41 @@
+{
+  "name": "bun-lambda-runtime",
+  "version": "0.1.0",
+  "description": "A dependency-free AWS Lambda runtime for Bun, for API Gateway HTTP API (payload 2.0) events.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rajp33/bun-lambda-runtime.git"
+  },
+  "bin": {
+    "bun-lambda-build-layer": "./scripts/build-layer.ts"
+  },
+  "files": [
+    "src",
+    "scripts",
+    "bootstrap",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "test:rie": "bun test ./test/rie/rie.check.ts",
+    "typecheck": "tsc --project tsconfig.json",
+    "lint": "oxlint --type-aware --deny-warnings",
+    "format": "oxfmt",
+    "format:check": "oxfmt --check",
+    "build-layer": "bun scripts/build-layer.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "oxlint-tsgolint": "7.0.2009",
+    "typescript": "7.0.2"
+  },
+  "packageManager": "bun@1.4.4"
+}

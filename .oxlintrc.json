@@ -1,0 +1,74 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "oxc", "eslint"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error"
+  },
+  "env": { "es2024": true },
+  "ignorePatterns": ["**/node_modules/**", "**/coverage/**", "**/dist/**"],
+  "rules": {
+    "typescript/no-explicit-any": "error",
+    "typescript/no-unsafe-assignment": "error",
+    "typescript/no-unsafe-argument": "error",
+    "typescript/no-unsafe-call": "error",
+    "typescript/no-unsafe-member-access": "error",
+    "typescript/no-unsafe-return": "error",
+
+    "typescript/no-restricted-types": [
+      "error",
+      {
+        "types": {
+          "unknown": "`unknown` is only allowed at the event-parsing boundary (src/event.ts). Use a concrete type.",
+          "Function": "`Function` accepts any callable. Write the signature.",
+          "Object": "`Object` accepts almost any value. Use `object` or a named interface."
+        }
+      }
+    ],
+
+    "typescript/consistent-type-assertions": ["error", { "assertionStyle": "never" }],
+    "typescript/no-non-null-assertion": "error",
+    "typescript/ban-ts-comment": [
+      "error",
+      {
+        "ts-expect-error": true,
+        "ts-ignore": true,
+        "ts-nocheck": true,
+        "ts-check": false
+      }
+    ],
+    "typescript/no-unnecessary-type-assertion": "error",
+
+    "typescript/switch-exhaustiveness-check": "error",
+    "typescript/strict-boolean-expressions": "error",
+    "typescript/no-unnecessary-condition": "error",
+    "typescript/no-floating-promises": "error",
+    "typescript/no-misused-promises": "error",
+    "typescript/await-thenable": "error",
+    "typescript/restrict-plus-operands": "error",
+    "typescript/restrict-template-expressions": "error",
+    "typescript/prefer-nullish-coalescing": "error",
+    "typescript/consistent-type-imports": "error",
+
+    "eslint/eqeqeq": "error",
+    "eslint/no-param-reassign": "error",
+    "eslint/prefer-const": "error",
+    "eslint/no-var": "error",
+    "eslint/no-console": "error"
+  },
+  "overrides": [
+    {
+      "files": ["src/event.ts"],
+      "rules": { "typescript/no-restricted-types": "off" }
+    },
+    {
+      "files": ["test/**"],
+      "rules": {
+        "typescript/consistent-type-assertions": [
+          "error",
+          { "assertionStyle": "as", "objectLiteralTypeAssertions": "allow" }
+        ]
+      }
+    }
+  ]
+}

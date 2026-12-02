@@ -1,0 +1,52 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bun run format:check
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun run test
+
+  # The layer and a bundled handler under the AWS Lambda Runtime Interface Emulator, in the
+  # provided.al2023 image (test/rie/Dockerfile). Needs Docker, which the runner has. The layer is
+  # built from Bun's real release download, checked against its SHASUMS256.txt.
+  rie:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - name: Build the layer and the function
+        run: |
+          bun scripts/build-layer.ts --arch x64 --out dist/layer.zip
+          mkdir -p dist/rie
+          unzip -q dist/layer.zip -d dist/rie/layer
+          bun build test/fixtures/echo-handler.ts --target bun --outfile dist/rie/index.js
+          docker build --file test/rie/Dockerfile --tag bun-lambda-runtime-rie dist/rie
+      - name: Start the emulator
+        run: |
+          docker run --detach --name rie --publish 127.0.0.1:9000:8080 bun-lambda-runtime-rie
+          curl --silent --show-error --fail --retry 30 --retry-all-errors --retry-delay 1 \
+            --output /dev/null --data '{"version":"2.0","rawPath":"/","rawQueryString":"","requestContext":{"domainName":"warmup.test","http":{"method":"GET"}},"isBase64Encoded":false}' \
+            http://127.0.0.1:9000/2015-03-31/functions/function/invocations
+      - run: bun run test:rie
+        env:
+          RIE_INVOKE_URL: http://127.0.0.1:9000/2015-03-31/functions/function/invocations
+      - if: always()
+        run: docker logs rie || true

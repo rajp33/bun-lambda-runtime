@@ -1,0 +1,10 @@
+#!/bin/sh
+# The Lambda custom runtime entry point. The layer puts Bun at /opt/bin/bun and this file at
+# /opt/bootstrap. It runs the function's file named by the handler setting: `index.handler`
+# runs ${LAMBDA_TASK_ROOT}/index.js (everything from the first `.` on is ignored). That file
+# calls `serve(handler)` from bun-lambda-runtime.
+#
+# --no-install stops Bun from installing missing packages from npm at run time: the function's
+# bundle must carry its dependencies.
+set -eu
+exec /opt/bin/bun --no-install "${LAMBDA_TASK_ROOT}/${_HANDLER%%.*}.js"
