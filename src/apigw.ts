@@ -13,11 +13,16 @@ export interface ApiGatewayV2Result {
 
 const BODILESS_METHODS = new Set(['GET', 'HEAD']);
 
+/** `http` only when the header says exactly that; every other value is `https`. */
+const schemeOf = (proto: string | null): 'http' | 'https' =>
+  proto?.toLowerCase() === 'http' ? 'http' : 'https';
+
 /**
  * The `Request` an API Gateway HTTP API event describes.
  *
  * - The URL is `rawPath` and `rawQueryString`, unchanged, on `requestContext.domainName` (not
- *   the client's `Host` header), with the `x-forwarded-proto` scheme (or `https`).
+ *   the client's `Host` header), with the `x-forwarded-proto` scheme when it is exactly `http` or
+ *   `https` (any case), and `https` otherwise. Anything else would let a header rewrite the URL.
  * - Header values are kept as sent; nothing is split on commas. `x-forwarded-for` is the value
  *   API Gateway set.
  * - `cookies` become one `Cookie` header, joined with `; `.
@@ -30,7 +35,7 @@ export const toRequest = (event: ApiGatewayV2Event): Request => {
   }
   // API Gateway sets domainName; the Host header is whatever the client sent.
   const host = event.requestContext.domainName;
-  const scheme = headers.get('x-forwarded-proto') ?? 'https';
+  const scheme = schemeOf(headers.get('x-forwarded-proto'));
   const query = event.rawQueryString === '' ? '' : `?${event.rawQueryString}`;
   const url = new URL(`${scheme}://${host}${event.rawPath}${query}`);
 

@@ -50,6 +50,18 @@ describe('toRequest', () => {
     expect(toRequest(event).url).toBe('http://api.example.test/');
   });
 
+  it('ignores an x-forwarded-proto that is not http or https, so it cannot rewrite the URL', () => {
+    for (const proto of ['https://evil.test/admin#', 'ftp', 'https, http', 'HTTPS://x', '']) {
+      const event = apiGatewayEvent({ headers: { 'x-forwarded-proto': proto }, rawPath: '/x' });
+      expect(toRequest(event).url).toBe('https://api.example.test/x');
+    }
+  });
+
+  it('accepts x-forwarded-proto case-insensitively', () => {
+    const event = apiGatewayEvent({ headers: { 'x-forwarded-proto': 'HTTP' }, rawPath: '/x' });
+    expect(toRequest(event).url).toBe('http://api.example.test/x');
+  });
+
   it('joins cookies into one Cookie header and never sends Set-Cookie', () => {
     const request = toRequest(
       apiGatewayEvent({ cookies: ['__Host-at=a1', '__Host-rt=r2', 'csrf=c3'] }),
